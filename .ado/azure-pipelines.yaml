@@ -1,144 +1,222 @@
-name: camo_jepa_$(Date:yyyyMMdd).$(Rev:r)
+# ==============================================================================
+# CaMo-JEPA Automated Build & Slurm GPU Training Pipeline
+# Builds a self-contained container image with application source code baked in,
+# pushes to private OCI registry, and triggers the Airflow GPU training DAG.
+# ==============================================================================
+
+name: camo_jepa_pipeline_$(Date:yyyyMMdd).$(Rev:r)
 
 trigger: none
 
-pool:
-  name: 'ADAS-L4-Linux-amd64'
-
 parameters:
-- name: pipelineRunId
-  displayName: 'Pipeline Run ID (Set "auto" for new build ID, or pass existing run ID)'
-  type: string
-  default: 'auto'
-- name: cancelPreviousRun
-  displayName: 'Cancel Previous Active Run (Set true to cancel any currently running pipeline before starting)'
-  type: boolean
-  default: false
-- name: attachToCurrentRun
-  displayName: 'Attach to Current Active Run (Set true to reconnect/monitor an active Airflow DAG run for this run ID)'
-  type: boolean
-  default: false
-- name: noGpu
-  displayName: 'Run without GPU (Set true to run slurm job without GPU resource for easier allocation)'
-  type: boolean
-  default: false
-- name: entryCommand
-  displayName: 'Entry Command executed on Slurm container (e.g. direct python command or shell script)'
-  type: string
-  default: 'torchrun --standalone --nproc_per_node=gpu -m src.camo_jepa.cli'
-- name: excludePatterns
-  displayName: 'S3 Upload Exclude Patterns (JSON array of file/folder patterns to exclude when packaging results for S3 upload)'
-  type: string
-  default: >-
-    [
-      "epoch_*.pt"
-    ]
-- name: extraEnv
-  displayName: 'Extra Environment Variable Overrides (KEY=VALUE multiline format)'
-  type: object
-  default:
-    envs: |
-      WORKSPACE_DIR=/workspaces/source
-      RUN_DIR=/workspaces/result/run_dir
-      DATASET_ROOT=/dataset/camo_jepa/datasets_converted_interp
-      EPOCHS=7
+  - name: pipelineRunId
+    displayName: 'Pipeline Run ID (Set "auto" for new build ID, or pass existing run ID)'
+    type: string
+    default: 'auto'
+
+  - name: resourcePreset
+    displayName: 'Slurm Resource Preset'
+    type: string
+    default: 'gpu_x8'
+    values:
+      - 'default_gpu'
+      - 'gpu_x4'
+      - 'gpu_x8'
+      - 'fullnode'
+
+  - name: entryCommand
+    displayName: 'Entry Command executed on Slurm container (e.g. direct python command or shell script)'
+    type: string
+    default: 'torchrun --standalone --nproc_per_node=gpu -m src.camo_jepa.cli'
+
+  - name: excludePatterns
+    displayName: 'S3 Upload Exclude Patterns (JSON array of file/folder patterns to exclude when packaging results for S3 upload)'
+    type: string
+    default: >-
+      [
+        "epoch_*.pt"
+      ]
+
+  - name: extraEnv
+    displayName: 'Extra Environment Variable Overrides (KEY=VALUE multiline format)'
+    type: object
+    default:
+      envs: |
+        WORKSPACE_DIR=/workspaces/source
+        RUN_DIR=/workspaces/result/run_dir
+        DATASET_ROOT=/dataset/camo_jepa/datasets_converted_interp
+        EPOCHS=7
 
 variables:
   system.debug: 'false'
+  AIRFLOW_DAG_ID: 'hcmut_camo_jepa_gpu_dag'
+  RESOLVED_IMAGE_TAG: '$(Build.BuildId)'
   ${{ if or(eq(parameters.pipelineRunId, 'auto'), eq(parameters.pipelineRunId, '')) }}:
-    PIPELINE_RUN_ID: run_$(Build.BuildId)
+    PIPELINE_RUN_ID: 'run_$(Build.BuildId)'
   ${{ if and(ne(parameters.pipelineRunId, 'auto'), ne(parameters.pipelineRunId, '')) }}:
-    PIPELINE_RUN_ID: ${{ parameters.pipelineRunId }}
-  ${{ if eq(parameters.noGpu, true) }}:
-    AIRFLOW_DAG_ID: slurm_camo_jepa_cpu_pipeline_dag
-  ${{ else }}:
-    AIRFLOW_DAG_ID: slurm_camo_jepa_pipeline_dag
-  S3_BUCKET: "training-artifacts"
+    PIPELINE_RUN_ID: '${{ parameters.pipelineRunId }}'
 
 stages:
-- stage: RunPipeline
-  displayName: 'Run Pipeline on Slurm (via Airflow)'
+# ============================================================================
+# Stage 1: Build & Push Image
+# ============================================================================
+- stage: Build
+  displayName: 'Build & Push Image'
   jobs:
-  - job: RunPipelineJob
-    displayName: 'Execute Airflow Slurm DAG'
+  - job: Build_Camo_Jepa
+    displayName: 'Build camo-jepa-hcmut Image'
+    pool:
+      name: 'ADAS-L4-Linux-amd64'
+    steps:
+      - checkout: self
+        lfs: true
+
+      - bash: |
+          set -e
+          echo "Disk space before build:"
+          df -h / /storage /ado/_work 2>/dev/null || true
+          rm -rf "$(Agent.TempDirectory)"/* /tmp/* /var/tmp/* 2>/dev/null || true
+
+          SRC_DIR="$(Build.SourcesDirectory)"
+
+          echo "=========================================================="
+          echo "Materializing Git LFS files in ${SRC_DIR}..."
+          echo "=========================================================="
+          (cd "${SRC_DIR}" && git lfs checkout)
+
+          DOCKERFILE_PATH="${SRC_DIR}/.ado/Dockerfile.camo_jepa"
+          if [ ! -f "${DOCKERFILE_PATH}" ]; then
+            if [ -f "${SRC_DIR}/Dockerfile.camo_jepa" ]; then
+              DOCKERFILE_PATH="${SRC_DIR}/Dockerfile.camo_jepa"
+            else
+              DOCKERFILE_PATH="${SRC_DIR}/Dockerfile"
+            fi
+          fi
+
+          REGISTRY="${IMAGE_REGISTRY:-${REGISTRY_URL}}"
+
+          echo "=========================================================="
+          echo "Building Self-Contained CaMo-JEPA Image with Latest Code"
+          echo "Base Image:    ${REGISTRY}/adas/camo-jepa-base:latest"
+          echo "Target tags:"
+          echo "  - ${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}"
+          echo "  - ${REGISTRY}/adas/camo-jepa-hcmut:latest"
+          echo "=========================================================="
+
+          docker buildx build --output type=image,push=true,oci-mediatypes=false --provenance=false \
+            --build-arg REGISTRY_URL="${REGISTRY}" \
+            --build-arg BASE_IMAGE_TAG="latest" \
+            -t "${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}" \
+            -t "${REGISTRY}/adas/camo-jepa-hcmut:latest" \
+            -f "${DOCKERFILE_PATH}" \
+            "${SRC_DIR}"
+
+          echo "Disk space after build:"
+          df -h / /storage /ado/_work 2>/dev/null || true
+        displayName: 'Build & push camo-jepa-hcmut image'
+        env:
+          RESOLVED_IMAGE_TAG: $(RESOLVED_IMAGE_TAG)
+
+      - bash: |
+          rm -rf "$(Agent.TempDirectory)"/* /tmp/* /var/tmp/* 2>/dev/null || true
+        displayName: 'Cleanup Temp Files'
+        condition: always()
+
+# ============================================================================
+# Stage 2: Trigger Airflow GPU Training DAG & Stream Real-time Slurm Logs
+# ============================================================================
+- stage: Train
+  displayName: 'Train on Slurm Cluster'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: Trigger_Airflow_Training
+    displayName: 'Trigger Airflow DAG & Stream Logs'
     timeoutInMinutes: 0
     cancelTimeoutInMinutes: 5
+    pool:
+      name: 'ADAS-L4-Linux-amd64'
     workspace:
       clean: all
     steps:
-    - checkout: none
+      - checkout: none
 
-    - script: |
-        # Build the Airflow conf JSON safely with jq (supports both JSON object and KEY=VALUE multiline)
-        AIRFLOW_CONF_JSON=$(jq -cn \
-          --arg run_id           "$PIPELINE_RUN_ID" \
-          --arg entry_command    "$ENTRY_COMMAND" \
-          --arg exclude_patterns "$EXCLUDE_PATTERNS" \
-          --arg user_extra       "$USER_EXTRA_ENV" \
-          '{
-            pipeline_run_id: $run_id,
-            entry_command: $entry_command,
-            exclude_patterns: (
-              $exclude_patterns
-              | if length > 0 and (startswith("[") or startswith("{")) then (try fromjson catch [])
-                else ["dataset_root", "run_logs", ".pth", ".pkl"] end
-            ),
-            extra_env: (
-              $user_extra
-              | split("\n")
-              | map(gsub("^\\s+|\\s+$"; ""))
-              | map(select(contains("=") and (startswith("#") | not)))
-              | map(split("=") | { (.[0] | gsub("^\\s+|\\s+$"; "")): (.[1:] | join("=") | gsub("^\\s+|\\s+$"; "")) })
-              | add // {}
-            )
-          }'
-        )
-        export AIRFLOW_CONF_JSON
+      - bash: |
+          set -e
+          REGISTRY="${IMAGE_REGISTRY:-${REGISTRY_URL}}"
+          IMAGE_REF="${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}"
 
-        TRIGGER_ARGS=()
-        if [ "$NO_GPU" = "True" ] || [ "$NO_GPU" = "true" ] || [ "$NO_GPU" = "1" ]; then
-          TRIGGER_ARGS+=("--no-gpu")
-        fi
-        if [ "$CANCEL_PREVIOUS" = "True" ] || [ "$CANCEL_PREVIOUS" = "true" ] || [ "$CANCEL_PREVIOUS" = "1" ]; then
-          TRIGGER_ARGS+=("--cancel-previous")
-        fi
-        if [ "$ATTACH_TO_CURRENT_RUN" = "True" ] || [ "$ATTACH_TO_CURRENT_RUN" = "true" ] || [ "$ATTACH_TO_CURRENT_RUN" = "1" ]; then
-          TRIGGER_ARGS+=("--attach")
-        fi
-        TRIGGER_ARGS+=("--stream-logs")
+          echo "=========================================================="
+          echo "Triggering Airflow GPU Training DAG"
+          echo "DAG ID:          $(AIRFLOW_DAG_ID)"
+          echo "Container Image: ${IMAGE_REF}"
+          echo "Resource Preset: ${{ parameters.resourcePreset }}"
+          echo "Pipeline Run ID: $(PIPELINE_RUN_ID)"
+          echo "=========================================================="
 
-        python3 -u $(AIRFLOW_TRIGGER_SCRIPT) "${TRIGGER_ARGS[@]}"
-      displayName: 'Execute CaMo-JEPA Pipeline on Slurm via Airflow'
-      env:
-        NO_GPU: '${{ parameters.noGpu }}'
-        CANCEL_PREVIOUS: '${{ parameters.cancelPreviousRun }}'
-        ATTACH_TO_CURRENT_RUN: '${{ parameters.attachToCurrentRun }}'
-        ENTRY_COMMAND: '${{ parameters.entryCommand }}'
-        EXCLUDE_PATTERNS: '${{ parameters.excludePatterns }}'
-        USER_EXTRA_ENV: '${{ parameters.extraEnv.envs }}'
-        AIRFLOW_DAG_ID: $(AIRFLOW_DAG_ID)
-        AIRFLOW_CANCEL_PREVIOUS: '${{ parameters.cancelPreviousRun }}'
-        AIRFLOW_ATTACH: '${{ parameters.attachToCurrentRun }}'
-        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          # Construct JSON configuration payload
+          CONF_JSON=$(jq -cn \
+            --arg img              "$IMAGE_REF" \
+            --arg preset           "${{ parameters.resourcePreset }}" \
+            --arg run_id           "$(PIPELINE_RUN_ID)" \
+            --arg cmd              "$ENTRY_COMMAND" \
+            --arg exclude_patterns "$EXCLUDE_PATTERNS" \
+            --arg user_extra       "$USER_EXTRA_ENV" \
+            '{
+              image: $img,
+              resource_preset: $preset,
+              pipeline_run_id: $run_id,
+              command: $cmd,
+              exclude_patterns: (
+                $exclude_patterns
+                | if length > 0 and (startswith("[") or startswith("{")) then (try fromjson catch [])
+                  else ["epoch_*.pt"] end
+              ),
+              extra_env: (
+                $user_extra
+                | split("\n")
+                | map(gsub("^\\s+|\\s+$"; ""))
+                | map(select(contains("=") and (startswith("#") | not)))
+                | map(split("=") | { (.[0] | gsub("^\\s+|\\s+$"; "")): (.[1:] | join("=") | gsub("^\\s+|\\s+$"; "")) })
+                | add // {}
+              )
+            } + (if ($cmd | length) > 0 then {command: $cmd} else {} end)')
 
-    - script: |
-        python3 -u $(AIRFLOW_TRIGGER_SCRIPT) --cancel \
-          --dag-id "$(AIRFLOW_DAG_ID)" \
-          --run-id "$(AIRFLOW_RUN_ID)" \
-          --pipeline-run-id "$(PIPELINE_RUN_ID)"
-      displayName: 'Cancel Airflow DAG Run and SLURM Job on Pipeline Cancellation'
-      condition: canceled()
-      env:
-        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+          echo "Payload: ${CONF_JSON}"
 
+          trigger_airflow_dag.py \
+            --dag-id "$(AIRFLOW_DAG_ID)" \
+            --conf "${CONF_JSON}" \
+            --stream-logs
+        displayName: 'Execute Training & Stream Real-time Slurm Logs'
+        env:
+          ENTRY_COMMAND: '${{ parameters.entryCommand }}'
+          EXCLUDE_PATTERNS: '${{ parameters.excludePatterns }}'
+          USER_EXTRA_ENV: '${{ parameters.extraEnv.envs }}'
+          RESOLVED_IMAGE_TAG: $(RESOLVED_IMAGE_TAG)
+          PIPELINE_RUN_ID: $(PIPELINE_RUN_ID)
+
+      - bash: |
+          trigger_airflow_dag.py --cancel \
+            --dag-id "$(AIRFLOW_DAG_ID)" \
+            --run-id "$(AIRFLOW_RUN_ID)" \
+            --pipeline-run-id "$(PIPELINE_RUN_ID)"
+        displayName: 'Cancel Airflow DAG Run on Pipeline Cancellation'
+        condition: canceled()
+
+# ============================================================================
+# Stage 3: Download from S3 & Publish Artifacts to Azure DevOps
+# ============================================================================
 - stage: PublishArtifacts
   displayName: 'Download & Publish Artifacts'
-  dependsOn: RunPipeline
+  dependsOn: Train
   condition: succeeded()
   jobs:
   - job: PublishArtifactsJob
     displayName: 'Download from S3 & Publish Artifact'
     timeoutInMinutes: 60
+    pool:
+      name: 'ADAS-L4-Linux-amd64'
     workspace:
       clean: all
     steps:
@@ -146,27 +224,24 @@ stages:
 
     - script: |
         set -e
-        bucket_name=$(S3_BUCKET)
-        s3_key="workspaces/slurm_camo_jepa_pipeline_dag/$(PIPELINE_RUN_ID)/results.tar.gz"
+        bucket_name="${S3_BUCKET:-training-artifacts}"
+        s3_key="workspaces/$(AIRFLOW_DAG_ID)/$(PIPELINE_RUN_ID)/results.tar.gz"
         archive_path="$(Agent.TempDirectory)/results.tar.gz"
         output_dir="$(Build.ArtifactStagingDirectory)/eval_results"
 
         echo "Downloading results from s3://${bucket_name}/${s3_key}..."
-        aws s3 cp --no-verify-ssl --endpoint-url $(S3_ENDPOINT) "s3://${bucket_name}/${s3_key}" "$archive_path"
-        
+        aws s3 cp --no-verify-ssl "s3://${bucket_name}/${s3_key}" "$archive_path"
+
         echo "Extracting results..."
         mkdir -p "$output_dir"
         tar -xzf "$archive_path" -C "$output_dir"
-        
+
         echo "Cleaning up archive to free disk space..."
         rm -f "$archive_path"
-        
+
         echo "Extraction complete. Directory listing:"
         find "$output_dir" -type f
       displayName: 'Download and Extract Evaluation Results'
-      env:
-        S3_BUCKET: "training-artifacts"
-        PIPELINE_RUN_ID: $(PIPELINE_RUN_ID)
 
     - task: PublishBuildArtifacts@1
       displayName: 'Publish Evaluation Results to Azure Artifacts'
