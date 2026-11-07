@@ -14,6 +14,11 @@ parameters:
     type: string
     default: 'auto'
 
+  - name: containerImage
+    displayName: 'Slurm Container Image (.sqsh or OCI image in registry-dc.vantixapps.net)'
+    type: string
+    default: 'camo-jepa-base.sqsh'
+
   - name: resourcePreset
     displayName: 'Slurm Resource Preset'
     type: string
@@ -58,13 +63,13 @@ variables:
 
 stages:
 # ============================================================================
-# Stage 1: Build & Push Image
+# Stage 1: Package & Upload Source Snapshot to S3 (< 10 seconds)
 # ============================================================================
 - stage: Build
-  displayName: 'Build & Push Image'
+  displayName: 'Package Source Snapshot'
   jobs:
-  - job: Build_Camo_Jepa
-    displayName: 'Build camo-jepa-hcmut Image'
+  - job: Package_Source_Snapshot
+    displayName: 'Create & Upload Source Archive'
     pool:
       name: 'ADAS-L4-Linux-amd64'
     steps:
@@ -73,7 +78,7 @@ stages:
 
       - bash: |
           set -e
-          echo "Disk space before build:"
+          echo "Disk space before snapshot packaging:"
           df -h / /storage /ado/_work 2>/dev/null || true
           rm -rf "$(Agent.TempDirectory)"/* /tmp/* /var/tmp/* 2>/dev/null || true
 
@@ -84,38 +89,44 @@ stages:
           echo "=========================================================="
           (cd "${SRC_DIR}" && git lfs checkout)
 
-          DOCKERFILE_PATH="${SRC_DIR}/.ado/Dockerfile.camo_jepa"
-          if [ ! -f "${DOCKERFILE_PATH}" ]; then
-            if [ -f "${SRC_DIR}/Dockerfile.camo_jepa" ]; then
-              DOCKERFILE_PATH="${SRC_DIR}/Dockerfile.camo_jepa"
-            else
-              DOCKERFILE_PATH="${SRC_DIR}/Dockerfile"
-            fi
+          BUILD_CONTEXT="${SRC_DIR}"
+          if [ -d "${SRC_DIR}/src/camo_jepa" ]; then
+            BUILD_CONTEXT="${SRC_DIR}"
+          elif [ -d "$(Pipeline.Workspace)/s/camo_jepa" ]; then
+            BUILD_CONTEXT="$(Pipeline.Workspace)/s/camo_jepa"
           fi
 
-          REGISTRY="${IMAGE_REGISTRY:-${REGISTRY_URL}}"
+          echo "Resolved Context: ${BUILD_CONTEXT}"
+
+          ARCHIVE_PATH="$(Agent.TempDirectory)/source.tar.gz"
+          echo "=========================================================="
+          echo "Creating source archive ${ARCHIVE_PATH}..."
+          echo "=========================================================="
+          tar -czf "${ARCHIVE_PATH}" \
+            --exclude='.git' \
+            --exclude='*.pt' \
+            --exclude='*.pth' \
+            --exclude='outputs' \
+            --exclude='wandb' \
+            --exclude='runs' \
+            -C "${BUILD_CONTEXT}" .
+
+          ARCHIVE_SIZE=$(ls -lh "${ARCHIVE_PATH}" | awk '{print $5}')
+          echo "Snapshot size: ${ARCHIVE_SIZE}"
+
+          S3_BUCKET="${S3_BUCKET:-training-artifacts}"
+          DAG_ID="$(AIRFLOW_DAG_ID)"
+          RUN_ID="$(PIPELINE_RUN_ID)"
+          S3_TARGET="s3://${S3_BUCKET}/workspaces/${DAG_ID}/${RUN_ID}/source.tar.gz"
 
           echo "=========================================================="
-          echo "Building Self-Contained CaMo-JEPA Image with Latest Code"
-          echo "Base Image:    ${REGISTRY}/adas/camo-jepa-base:latest"
-          echo "Target tags:"
-          echo "  - ${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}"
-          echo "  - ${REGISTRY}/adas/camo-jepa-hcmut:latest"
+          echo "Uploading source snapshot to ${S3_TARGET}..."
           echo "=========================================================="
-
-          docker buildx build --output type=image,push=true,oci-mediatypes=false --provenance=false \
-            --build-arg REGISTRY_URL="${REGISTRY}" \
-            --build-arg BASE_IMAGE_TAG="latest" \
-            -t "${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}" \
-            -t "${REGISTRY}/adas/camo-jepa-hcmut:latest" \
-            -f "${DOCKERFILE_PATH}" \
-            "${SRC_DIR}"
-
-          echo "Disk space after build:"
-          df -h / /storage /ado/_work 2>/dev/null || true
-        displayName: 'Build & push camo-jepa-hcmut image'
+          aws s3 cp --no-verify-ssl "${ARCHIVE_PATH}" "${S3_TARGET}"
+          echo "==> Successfully uploaded source snapshot to S3 in seconds!"
+        displayName: 'Package & upload source.tar.gz to S3'
         env:
-          RESOLVED_IMAGE_TAG: $(RESOLVED_IMAGE_TAG)
+          PIPELINE_RUN_ID: $(PIPELINE_RUN_ID)
 
       - bash: |
           rm -rf "$(Agent.TempDirectory)"/* /tmp/* /var/tmp/* 2>/dev/null || true
@@ -143,8 +154,7 @@ stages:
 
       - bash: |
           set -e
-          REGISTRY="${IMAGE_REGISTRY:-${REGISTRY_URL}}"
-          IMAGE_REF="${REGISTRY}/adas/camo-jepa-hcmut:${RESOLVED_IMAGE_TAG}"
+          IMAGE_REF="${{ parameters.containerImage }}"
 
           echo "=========================================================="
           echo "Triggering Airflow GPU Training DAG"
@@ -225,23 +235,16 @@ stages:
     - script: |
         set -e
         bucket_name="${S3_BUCKET:-training-artifacts}"
-        s3_key="workspaces/$(AIRFLOW_DAG_ID)/$(PIPELINE_RUN_ID)/results.tar.gz"
-        archive_path="$(Agent.TempDirectory)/results.tar.gz"
+        s3_path="workspaces/$(AIRFLOW_DAG_ID)/$(PIPELINE_RUN_ID)/results"
         output_dir="$(Build.ArtifactStagingDirectory)/eval_results"
-
-        echo "Downloading results from s3://${bucket_name}/${s3_key}..."
-        aws s3 cp --no-verify-ssl "s3://${bucket_name}/${s3_key}" "$archive_path"
-
-        echo "Extracting results..."
         mkdir -p "$output_dir"
-        tar -xzf "$archive_path" -C "$output_dir"
 
-        echo "Cleaning up archive to free disk space..."
-        rm -f "$archive_path"
+        echo "Downloading evaluation results from s3://${bucket_name}/${s3_path}..."
+        aws s3 cp --no-verify-ssl --recursive "s3://${bucket_name}/${s3_path}" "$output_dir"
 
-        echo "Extraction complete. Directory listing:"
+        echo "Download complete. Directory listing:"
         find "$output_dir" -type f
-      displayName: 'Download and Extract Evaluation Results'
+      displayName: 'Download Evaluation Results'
 
     - task: PublishBuildArtifacts@1
       displayName: 'Publish Evaluation Results to Azure Artifacts'
