@@ -91,6 +91,8 @@ stages:
           fi
 
           echo "Resolved Context: ${BUILD_CONTEXT}"
+          echo "Listing snapshot context directory contents:"
+          ls -la "${BUILD_CONTEXT}" | head -n 15
 
           ARCHIVE_PATH="$(Agent.TempDirectory)/source.tar.gz"
           echo "=========================================================="
@@ -175,12 +177,15 @@ stages:
                   else ["epoch_*.pt"] end
               ),
               extra_env: (
-                $user_extra
-                | split("\n")
-                | map(gsub("^\\s+|\\s+$"; ""))
-                | map(select(contains("=") and (startswith("#") | not)))
-                | map(split("=") | { (.[0] | gsub("^\\s+|\\s+$"; "")): (.[1:] | join("=") | gsub("^\\s+|\\s+$"; "")) })
-                | add // {}
+                { PYTHONUNBUFFERED: "1" } +
+                (
+                  $user_extra
+                  | split("\n")
+                  | map(gsub("^\\s+|\\s+$"; ""))
+                  | map(select(contains("=") and (startswith("#") | not)))
+                  | map(split("=") | { (.[0] | gsub("^\\s+|\\s+$"; "")): (.[1:] | join("=") | gsub("^\\s+|\\s+$"; "")) })
+                  | add // {}
+                )
               )
             } + (if ($cmd | length) > 0 then {command: $cmd} else {} end)')
 
@@ -197,6 +202,10 @@ stages:
           USER_EXTRA_ENV: '${{ parameters.extraEnv.envs }}'
           RESOLVED_IMAGE_TAG: $(RESOLVED_IMAGE_TAG)
           PIPELINE_RUN_ID: $(PIPELINE_RUN_ID)
+          PYTHONUNBUFFERED: '1'
+          AIRFLOW_POLL_INTERVAL: '3'
+          AIRFLOW_HEARTBEAT_INTERVAL: '30'
+          AIRFLOW_TARGET_TASK_ID: 'stage_run_pipeline'
 
       - bash: |
           trigger_airflow_dag.py --cancel \
