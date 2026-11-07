@@ -14,11 +14,6 @@ parameters:
     type: string
     default: 'auto'
 
-  - name: containerImage
-    displayName: 'Slurm Container Image (.sqsh or OCI image in registry-dc.vantixapps.net)'
-    type: string
-    default: 'camo-jepa-base.sqsh'
-
   - name: resourcePreset
     displayName: 'Slurm Resource Preset'
     type: string
@@ -27,7 +22,6 @@ parameters:
       - 'default_gpu'
       - 'gpu_x4'
       - 'gpu_x8'
-      - 'fullnode'
 
   - name: entryCommand
     displayName: 'Entry Command executed on Slurm container (e.g. direct python command or shell script)'
@@ -104,8 +98,6 @@ stages:
           echo "=========================================================="
           tar -czf "${ARCHIVE_PATH}" \
             --exclude='.git' \
-            --exclude='*.pt' \
-            --exclude='*.pth' \
             --exclude='outputs' \
             --exclude='wandb' \
             --exclude='runs' \
@@ -154,7 +146,7 @@ stages:
 
       - bash: |
           set -e
-          IMAGE_REF="${{ parameters.containerImage }}"
+          IMAGE_REF="camo-jepa-base.sqsh"
 
           echo "=========================================================="
           echo "Triggering Airflow GPU Training DAG"
