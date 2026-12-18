@@ -75,6 +75,7 @@ def main() -> None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     config = CaMoJEPAConfig()
+    torch.manual_seed(config.seed)
 
     # Setup V-JEPA2 root path
     setup_vjepa2_path(config.vjepa2_root)
@@ -103,6 +104,8 @@ def main() -> None:
         print(f"[INFO] Running Scenario : {scenario_name}")
         print(f"[INFO] Ablation Flags   : {ablation_flags}")
         print(f"[INFO] Training Mode    : {mode}")
+        print(f"[INFO] Motion branch    : {config.motion_config}")
+        print(f"[INFO] Seed: {config.seed} | Batch/GPU: {config.batch_size}")
         print(f"[INFO] Logging metrics to: {log_file_path}")
         print(f"[INFO] Latest Checkpoint : {latest_ckpt_path}")
         print(f"[INFO] Best Checkpoint   : {best_ckpt_path}")
@@ -131,7 +134,7 @@ def main() -> None:
     )
     if is_main:
         print(f"[INFO] Dataset Split    : '{config.dataset_split}' ({len(dataset):,} training clips loaded from {config.dataset_root})")
-    sampler = DistributedSampler(dataset, shuffle=True) if is_ddp else None
+    sampler = DistributedSampler(dataset, shuffle=True, seed=config.seed) if is_ddp else None
     dataloader = DataLoader(
         dataset,
         batch_size=config.batch_size,
@@ -196,10 +199,12 @@ def main() -> None:
 
     # Resume from Checkpoint
     start_epoch = 1
+    resume_step = 0
+    resume_loss = 0.0
     best_loss = float("inf")
 
     resume_path = Path(config.resume_checkpoint_path) if config.resume_checkpoint_path else None
-    if resume_path and resume_path.exists():
+    if resume_path:
         if is_main:
             print(f"[INFO] Resuming from checkpoint: {resume_path}")
         ckpt_data, epoch, optimizer = load_checkpoint(
@@ -209,19 +214,19 @@ def main() -> None:
             strict=False,
         )
         if epoch is not None:
+            resume_step = ckpt_data.get("step", 0)
+            resume_loss = ckpt_data.get("running_loss", 0.0)
+            start_epoch = epoch if resume_step else epoch + 1
             if is_main:
-                print(f"[INFO] Resuming training from epoch {epoch + 1}.")
-            start_epoch = epoch + 1
+                print(f"[INFO] Resuming training from epoch {start_epoch}, batch {resume_step + 1}.")
             if "best_loss" in ckpt_data:
                 best_loss = float(ckpt_data["best_loss"])
+        del ckpt_data
         # Override optimizer LR with configured learning rate for fine-tuning
         for param_group in optimizer.param_groups:
             param_group["lr"] = config.learning_rate
         if is_main:
             print(f"[INFO] Optimizer learning rate set to: {config.learning_rate}")
-    elif resume_path:
-        if is_main:
-            print(f"[WARN] RESUME_CHECKPOINT is set but file not found: {resume_path}. Starting from scratch.")
     else:
         if is_main:
             print(f"[INFO] No resume checkpoint set. Starting fresh training.")
@@ -229,15 +234,21 @@ def main() -> None:
     num_epochs = config.num_epochs
     n_steps_per_epoch = config.n_steps_per_epoch
     total_steps = len(dataloader)
+    if start_epoch > num_epochs or resume_step >= total_steps:
+        raise ValueError("No training steps left. Check EPOCHS and RESUME_CHECKPOINT.")
 
     for epoch in range(start_epoch, num_epochs + 1):
         if sampler is not None:
             sampler.set_epoch(epoch)  # Ensures different shuffle per epoch in DDP
+        # Use the same clip and mask sequence across variants, with distinct masks per rank.
+        torch.manual_seed(config.seed + epoch * (dist.get_world_size() if is_ddp else 1) + max(local_rank, 0))
         model.train()
-        running_epoch_loss = 0.0
-        num_batches_in_epoch = 0
+        running_epoch_loss = resume_loss if epoch == start_epoch else 0.0
+        num_batches_in_epoch = resume_step if epoch == start_epoch else 0
 
         for batch_idx, batch in enumerate(dataloader, start=1):
+            if epoch == start_epoch and batch_idx <= resume_step:
+                continue
             step_start_time = time.time()
             # Execute full train step (Forward -> Loss -> Backprop -> Optimizer step -> EMA update)
             if hasattr(batch, "to"):
@@ -245,6 +256,9 @@ def main() -> None:
             elif hasattr(batch, "images"):
                 batch.images = batch.images.to(device)
             output = train_step(model, batch, optimizer, base_model.loss_fn, scaler=scaler)
+            if is_main and batch_idx == 1:
+                motion_shape = tuple(output.dynamic_features.shape) if output.dynamic_features is not None else None
+                print(f"[INFO] Motion tokens: {motion_shape} | Fused: {tuple(output.fused_features.shape)}")
             step_time = time.time() - step_start_time
 
             current_losses = {
@@ -263,11 +277,21 @@ def main() -> None:
                     
                     # Gradient Diagnostics (Requires scaler.unscale_ to be called in engine.py first)
                     gate_grad_norm = 0.0
+                    motion_grad_norm = 0.0
+                    residual_ratio = 0.0
                     proj_grad_norm = 0.0
                     predictor_grad_norm = 0.0
 
                     if not config.ablation_motion_branch and base_model.fusion.gate.grad is not None:
                         gate_grad_norm = base_model.fusion.gate.grad.norm().item()
+                    if output.dynamic_features is not None:
+                        grad = base_model.flow_encoder.proj.weight.grad
+                        if grad is not None:
+                            motion_grad_norm = grad.norm().item()
+                        static = output.static_features.detach()
+                        residual_norm = torch.dist(output.fused_features.detach(), static)
+                        residual_ratio = (residual_norm / static.norm().clamp_min(1e-8)).item()
+                        del static
                     if not config.ablation_factorizer and hasattr(base_model.factorizer, 'raw_projection') and base_model.factorizer.raw_projection.grad is not None:
                         proj_grad_norm = base_model.factorizer.raw_projection.grad.norm().item()
                     if hasattr(base_model, 'predictor'):
@@ -293,7 +317,8 @@ def main() -> None:
                         f"Loss: {step_loss:.4f} ({loss_str}) | "
                         f"Speed: {step_time:.2f}s/step\n"
                         f"      -> Grad Norms | Predictor: {predictor_grad_norm:.4e} | "
-                        f"Fusion Gate: {gate_grad_norm:.4e} | Factorizer Proj: {proj_grad_norm:.4e}"
+                        f"Fusion Gate: {gate_grad_norm:.4e} | Factorizer Proj: {proj_grad_norm:.4e} | "
+                        f"Motion Proj: {motion_grad_norm:.4e} | Motion residual ratio: {residual_ratio:.4e}"
                     )
                     step_log_record = {
                         "timestamp": datetime.now().isoformat(),
@@ -301,11 +326,16 @@ def main() -> None:
                         "step": batch_idx,
                         "total_steps": total_steps,
                         "scenario": scenario_name,
+                        "motion": config.motion_config,
+                        "motion_residual_ratio": residual_ratio,
+                        "seed": config.seed,
+                        "batch_per_gpu": config.batch_size,
                         "losses": current_losses,
                         "step_time_sec": round(step_time, 3),
                         "grad_norms": {
                             "predictor": predictor_grad_norm,
                             "fusion_gate": gate_grad_norm,
+                            "motion_proj": motion_grad_norm,
                             "factorizer_proj": proj_grad_norm,
                         },
                         "vram": {
@@ -320,13 +350,18 @@ def main() -> None:
                     with open(log_file_path, "a", encoding="utf-8") as f:
                         f.write(json.dumps(step_log_record) + "\n")
 
-                    # Save mid-epoch checkpoint (include epoch to prevent overwriting)
-                    step_ckpt_path = checkpoint_dir / f"epoch_{epoch:03d}_step_{batch_idx:06d}.pt"
+                    # Rotate the large EMA snapshot. The epoch-end checkpoint covers the last batch.
+                    if batch_idx == total_steps:
+                        continue
+                    step_ckpt_path = checkpoint_dir / "epoch_step_latest.pt"
                     save_checkpoint(
                         checkpoint_path=step_ckpt_path,
                         model=base_model,  # Always save base model state_dict (unwrapped from DDP)
                         epoch=epoch,
                         optimizer=optimizer,
+                        step=batch_idx,
+                        running_loss=running_epoch_loss,
+                        best_loss=best_loss,
                     )
                     print(f"[INFO] Mid-epoch checkpoint saved to {step_ckpt_path}")
 
@@ -366,6 +401,7 @@ def main() -> None:
                 model=base_model,  # Always save unwrapped base model state_dict
                 epoch=epoch,
                 optimizer=optimizer,
+                best_loss=min(best_loss, epoch_avg_loss),
             )
             print(f"[INFO] [Epoch {epoch:03d}] Latest checkpoint updated at {saved_path}")
 
@@ -376,6 +412,7 @@ def main() -> None:
                     model=base_model,
                     epoch=epoch,
                     optimizer=optimizer,
+                    best_loss=best_loss,
                 )
                 print(f"[INFO] [Epoch {epoch:03d}] New best loss ({best_loss:.4f})! Saved best checkpoint to {best_ckpt_path}")
 

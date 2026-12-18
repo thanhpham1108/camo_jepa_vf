@@ -42,7 +42,7 @@ class ModelOutput:
     - ``static_features``: [B, T-1, N, D] - Raw static ViT features
     - ``fused_features``: [B, T-1, N, D] - Fused multimodal features
     - ``z_task``: [B, (T-1)*N, D] or [B, T-1, N, D] - Task-specific representations
-    - ``dynamic_features``: Optional [B, T-1, N, D] - Motion flow tokens
+    - ``dynamic_features``: Optional [B, T-1, N_motion, D] - Motion flow tokens
     - ``z_exogenous``: Optional [B, (T-1)*N, D] - Exogenous features
     - ``P_task``: Optional [D, D_task] - Task projection matrix for do(a_t) interventions
     - ``P_exogenous``: Optional [D, D_exo] - Exogenous projection matrix

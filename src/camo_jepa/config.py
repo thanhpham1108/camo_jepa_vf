@@ -7,6 +7,15 @@ import os
 _RUN_DIR = os.environ.get("RUN_DIR", "work_dirs")
 
 
+def _motion_pos_env() -> bool | None:
+    value = os.environ.get("MOTION_POS")
+    if value is None:
+        return None
+    if value.lower() not in {"true", "false", "1", "0"}:
+        raise ValueError("MOTION_POS must be true, false, 1 or 0")
+    return value.lower() in {"true", "1"}
+
+
 @dataclass(frozen=True)
 class CaMoJEPAConfig:
     dataset_root: str = os.environ.get("DATASET_ROOT", "/dataset/camo_jepa/datasets_converted_interp")
@@ -15,9 +24,9 @@ class CaMoJEPAConfig:
     stride: int = 1
     image_size: Tuple[int, int] = (256, 256)
     max_cached_episodes: int = 16
-    # batch_size=4 is the confirmed safe value for 1x A100-40GB with FlowFormer+ViT-L
-    # cli.py will scale this automatically if 2 GPUs are available
-    batch_size: int = 12
+    # Per GPU under torchrun.
+    batch_size: int = field(default_factory=lambda: int(os.environ.get("BATCH_SIZE", 12)))
+    seed: int = field(default_factory=lambda: int(os.environ.get("SEED", 17)))
     shuffle: bool = True
     num_workers: int = 4
 
@@ -47,6 +56,11 @@ class CaMoJEPAConfig:
 
     # Motion encoder parameters
     flow_channels: int = 2
+    motion_source: str = field(default_factory=lambda: os.environ.get("MOTION_SOURCE", "full"))
+    motion_patch_size: int | None = field(default_factory=lambda: (
+        int(os.environ["MOTION_PATCH_SIZE"]) if "MOTION_PATCH_SIZE" in os.environ else None
+    ))
+    motion_pos: bool | None = field(default_factory=_motion_pos_env)
 
     # Fusion parameters
     fusion_num_heads: int = 16
@@ -86,6 +100,30 @@ class CaMoJEPAConfig:
     orthogonality_loss_weight: float = 0.5
     reconstruction_loss_weight: float = 0.0
 
+    @property
+    def static_grid(self) -> tuple[int, int]:
+        width, height = self.image_size
+        return height // 16, width // 16
+
+    @property
+    def motion_stride(self) -> int:
+        return self.motion_patch_size * (1 if self.motion_source == "full" else 8)
+
+    @property
+    def motion_grid(self) -> tuple[int, int]:
+        width, height = self.image_size
+        return height // self.motion_stride, width // self.motion_stride
+
+    @property
+    def motion_config(self) -> dict:
+        return {
+            "source": self.motion_source,
+            "patch_size": self.motion_patch_size,
+            "pos": self.motion_pos,
+            "grid": self.motion_grid,
+            "disabled": self.ablation_motion_branch,
+        }
+
     def __post_init__(self) -> None:
         if self.history_length < 2:
             raise ValueError("history_length must be at least 2 for consecutive frame clips")
@@ -93,6 +131,16 @@ class CaMoJEPAConfig:
             raise ValueError("stride must be positive")
         if len(self.image_size) != 2 or any(size < 1 for size in self.image_size):
             raise ValueError("image_size must be a positive (width, height) pair")
+        if self.motion_source not in {"full", "coarse_px", "legacy_raw"}:
+            raise ValueError("MOTION_SOURCE must be full, coarse_px or legacy_raw")
+        if self.motion_source != "full" and not self.freeze_flow_estimator:
+            raise ValueError("Only MOTION_SOURCE=full supports training FlowFormer++")
+        if self.motion_patch_size is None:
+            object.__setattr__(self, "motion_patch_size", 2 if self.motion_source == "coarse_px" else 16)
+        if self.motion_pos is None:
+            object.__setattr__(self, "motion_pos", self.motion_source != "legacy_raw")
+        if self.motion_stride < 1 or any(size % 16 or size % self.motion_stride for size in self.image_size):
+            raise ValueError("image_size must be divisible by ViT and motion patch strides")
         if self.latent_dim != 1024:
             raise ValueError("latent_dim must be 1024 to match the Drive-JEPA ViT-L encoder")
         if self.fusion_num_heads < 1:

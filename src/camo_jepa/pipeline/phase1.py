@@ -38,6 +38,8 @@ class CaMoJEPAPipeline(nn.Module):
             flowformer_root=config.flowformer_root,
             token_dim=config.latent_dim,
             flow_channels=config.flow_channels,
+            motion_source=config.motion_source,
+            motion_patch_size=config.motion_patch_size,
         )
 
         # 4. Predictor (Causal) (trainable or not)
@@ -60,6 +62,8 @@ class CaMoJEPAPipeline(nn.Module):
             config.latent_dim,
             num_heads=config.fusion_num_heads,
             fusion_scale=config.fusion_scale,
+            static_grid=config.static_grid if config.motion_pos else None,
+            motion_grid=config.motion_grid if config.motion_pos else None,
         )
         self.factorizer = LatentFactorizer(config.latent_dim, config.task_dim, enforce_orthogonality=config.enforce_orthogonality)
         self.confounder = ConfounderGRU(config.latent_dim, config.confounder_dim)
@@ -78,6 +82,7 @@ class CaMoJEPAPipeline(nn.Module):
 
         # Configure which modules are trainable based on the config
         self.configure_trainable_modules()
+        self.train()
 
     @staticmethod
     def _gather_tokens(tokens: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
@@ -149,13 +154,15 @@ class CaMoJEPAPipeline(nn.Module):
 
     def forward(self, batch: FrameBatch) -> ModelOutput:
         batch.validate()
+        if batch.images.shape[-2:] != self.config.image_size[::-1]:
+            raise ValueError("Batch height and width must match the configured image_size (width, height)")
 
         # Step 1: Static branch — keep full patch tokens [B, T-1, N_p, 1024]
         context_tokens = self.context_encoder.forward_tokens(batch.images)
         with torch.no_grad():
             target_tokens = self.target_encoder.forward_tokens(batch.images)
 
-        # Step 2: Motion branch — [B, T-1, N_p, 1024]
+        # Step 2: Motion branch — [B, T-1, N_motion, 1024]
         if self.config.ablation_motion_branch:
             dynamic = None
         else:

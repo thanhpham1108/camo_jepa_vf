@@ -23,6 +23,30 @@ def _normalize_state_dict(state_dict: dict[str, torch.Tensor]) -> dict[str, torc
     return normalized
 
 
+def select_flow(output, source: str, n: int, h: int, w: int) -> torch.Tensor:
+    """Decode FlowFormer++'s eval pair or final full-resolution train prediction."""
+    coarse = None
+    if isinstance(output, tuple) and len(output) == 2:
+        full, coarse = output
+    elif isinstance(output, list) and output:
+        full = output[-1]
+    elif torch.is_tensor(output):
+        full = output
+    else:
+        raise TypeError("Unexpected FlowFormer++ output")
+
+    if not torch.is_tensor(full) or full.shape != (n, 2, h, w):
+        raise ValueError(f"Expected full flow with shape {(n, 2, h, w)}")
+    if source == "full":
+        return full
+    if source not in {"coarse_px", "legacy_raw"}:
+        raise ValueError(f"Unknown motion source: {source}")
+    if h % 8 or w % 8 or not torch.is_tensor(coarse) or coarse.shape != (n, 2, h // 8, w // 8):
+        raise ValueError("Coarse flow requires the FlowFormer++ eval pair at stride 8")
+    # The coarse decoder measures displacement in feature cells, not image pixels.
+    return coarse * 8.0 if source == "coarse_px" else coarse
+
+
 class FlowFormerPlusPlusEstimator(nn.Module):
     """FlowFormer++ optical flow estimator dynamically imported from source root."""
 
@@ -31,8 +55,10 @@ class FlowFormerPlusPlusEstimator(nn.Module):
         checkpoint_path: str | Path,
         flowformer_root: str | Path,
         config_name: str = "submissions",
+        motion_source: str = "full",
     ) -> None:
         super().__init__()
+        self.motion_source = motion_source
         checkpoint_path = Path(checkpoint_path).expanduser().resolve()
         flowformer_root = Path(flowformer_root).expanduser().resolve()
         self._flowformer_root = flowformer_root
@@ -45,7 +71,7 @@ class FlowFormerPlusPlusEstimator(nn.Module):
 
         # Fetch the configuration and build the FlowFormer++ backbone.
         cfg = get_cfg()
-        cfg.pretrain = False  # Tránh tải từ Hugging Face; toàn bộ weights đã được nạp từ local checkpoint kitti_finetune_vf.pth
+        cfg[cfg.transformer].pretrain = False  # Use the local checkpoint without downloading weights.
         self.backbone = build_flowformer(cfg)
 
         # Load the checkpoint into the backbone.
@@ -119,7 +145,7 @@ class FlowFormerPlusPlusEstimator(nn.Module):
         print(f"Loaded compatible weights from checkpoint: {checkpoint_path}")
 
     def forward(self, images: torch.Tensor) -> torch.Tensor:
-        """Return 2-channel optical flow maps [B, T-1, 2, H, W] for consecutive frames."""
+        """Return [B, T-1, 2, H_flow, W_flow] at the selected decoder resolution."""
         if images.ndim != 5 or images.shape[2] != 3:
             raise ValueError(f"Expected images shape [B, T, 3, H, W], got {tuple(images.shape)}")
         batch, frames, channels, height, width = images.shape
@@ -134,19 +160,8 @@ class FlowFormerPlusPlusEstimator(nn.Module):
         img2 = images[:, 1:].reshape(-1, channels, height, width).contiguous()
         output = self.backbone(img1, img2)
 
-        flow = output
-        while isinstance(flow, (tuple, list)):
-            if isinstance(flow[0], (tuple, list)):
-                flow = flow[0]
-            else:
-                # Take the last element if the flow is a list/tuple of multiple outputs.
-                flow = flow[-1]
-
-        if not isinstance(flow, torch.Tensor):
-            raise TypeError(f"FlowFormer++ output format not recognized, got {type(flow)}")
-
-        _, channels, h_out, w_out = flow.shape
-        return flow.reshape(batch, frames - 1, channels, h_out, w_out)
+        flow = select_flow(output, self.motion_source, batch * (frames - 1), height, width)
+        return flow.reshape(batch, frames - 1, *flow.shape[1:])
 
 
 class FlowTokenEncoder(nn.Module):
@@ -156,10 +171,13 @@ class FlowTokenEncoder(nn.Module):
         self,
         flow_channels: int = 2,
         token_dim: int = 1024,
+        patch_size: int = 16,
     ) -> None:
         super().__init__()
-        self.patch_size = 16
-        self.proj = nn.Conv2d(flow_channels, token_dim, kernel_size=16, stride=16)
+        if patch_size < 1:
+            raise ValueError("Motion patch size must be positive")
+        self.patch_size = patch_size
+        self.proj = nn.Conv2d(flow_channels, token_dim, kernel_size=patch_size, stride=patch_size)
         self.norm = nn.LayerNorm(token_dim)
 
     def forward(self, flow: torch.Tensor) -> torch.Tensor:
@@ -168,6 +186,8 @@ class FlowTokenEncoder(nn.Module):
             raise ValueError("flow must have shape [batch, time, channels, height, width]")
 
         batch, frames, channels, height, width = flow.shape
+        if height % self.patch_size or width % self.patch_size:
+            raise ValueError(f"Flow shape {(height, width)} must be divisible by patch size {self.patch_size}")
         flow_flat = flow.reshape(batch * frames, channels, height, width)
         x = self.proj(flow_flat)
         x = x.flatten(2).permute(0, 2, 1)
@@ -181,14 +201,22 @@ def build_motion_encoders(
     flowformer_root: str | Path,
     token_dim: int = 1024,
     flow_channels: int = 2,
+    motion_source: str = "full",
+    motion_patch_size: int = 16,
 ) -> tuple[FlowFormerPlusPlusEstimator, FlowTokenEncoder]:
     """Build optical flow estimator and motion token encoder components."""
     estimator = FlowFormerPlusPlusEstimator(
         checkpoint_path=flowformer_checkpoint_path,
         flowformer_root=flowformer_root,
+        motion_source=motion_source,
     )
-    token_encoder = FlowTokenEncoder(
-        flow_channels=flow_channels,
-        token_dim=token_dim,
-    )
+    # Changing the kernel size must not change initialization of downstream modules.
+    projection_seed = torch.randint(2**31, ()).item()
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(projection_seed)
+        token_encoder = FlowTokenEncoder(
+            flow_channels=flow_channels,
+            token_dim=token_dim,
+            patch_size=motion_patch_size,
+        )
     return estimator, token_encoder
